@@ -1,0 +1,2 @@
+model,framework,technique,quant_precision,original_rmse,compressed_rmse,rmse_increase,original_latency_ms,compressed_latency_ms,speedup_factor,original_energy_joules,compressed_energy_joules,compressed_power_w
+MyMLP_HLS,Uncompressed,False,"fixed<16,6>fixed<16,6>",0.044983111766578716,0.12819819,0.08321507975697323,0.005546447009163893,0.00124,4.472941136422494,0.00015380246201192536,0.0,0.0

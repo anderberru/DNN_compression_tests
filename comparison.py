@@ -137,19 +137,21 @@ def compute_comparison_metrics(metric_values, metric_name="rmse_increase"):
         )
     return value
 
-def compare_models(original_model, compressed_model, dataloader, device="cpu", num_threads=1):
+def compare_models(original_model, compressed_model, dataloader, device="cpu", num_threads=1, cached_orig_results=None):
 
     if num_threads is not None:
         torch.set_num_threads(num_threads)
 
-    original_model.eval()
     compressed_model.eval()
-
-    prep_orig = PreparedModel(original_model)
     prep_comp = PreparedModel(compressed_model)
-
-    orig_results = evaluate_single_model(prep_orig, dataloader)
     comp_results = evaluate_single_model(prep_comp, dataloader)
+
+    if cached_orig_results is not None:
+        orig_results = cached_orig_results
+    else:
+        original_model.eval()
+        prep_orig = PreparedModel(original_model)
+        orig_results = evaluate_single_model(prep_orig, dataloader)
 
     return {
         "original": orig_results,

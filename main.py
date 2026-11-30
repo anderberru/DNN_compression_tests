@@ -19,6 +19,7 @@ from vivado_simulation import simulate_vivado
 from dataset_folder.myDataset import MyDataset
 import frameworks
 from frameworks.framework import Framework
+from hls_convert import _prepare_pytorch_model_for_hls
 
 try:
     import yaml
@@ -604,6 +605,7 @@ def main():
     grid_results = []
     dataset_cache = {}
     original_model_cache = {}
+    original_metrics_cache = {}
     for model_name, (framework_name, technique) in itertools.product(model_names, compression_configs):
         model_class = model_list.get(model_name)
         if model_class is None:
@@ -705,6 +707,12 @@ def main():
             # print(f"Real sparsity in {framework_instance.__class__.__name__}: {(zeros/total_params)*100:.2f}%")
             print(type(model_compressed))
 
+            # Si el pipeline incluye pruning (y no es cuantización pura en CPU), compactar físicamente
+            pruning_keywords = ("prun", "l1", "l2", "fpgm", "wanda", "magnitude", "struct")
+            if any(k in pipeline_technique.lower() for k in pruning_keywords):
+                model_compressed = _prepare_pytorch_model_for_hls(
+                    model_compressed, reference_model=model_original
+                )
         # print("Original model:", model_original)
         # print("Compressed model:", model_compressed)
         model_cache.append(model_compressed)
@@ -714,7 +722,11 @@ def main():
             model_compressed,
             test_loader,
             device="cpu",
+            cached_orig_results=original_metrics_cache.get(model_name)
         )
+
+        if model_name not in original_metrics_cache:
+            original_metrics_cache[model_name] = comparison_results["original"]
 
         grid_results.append(
             {

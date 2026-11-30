@@ -7,6 +7,136 @@ import subprocess
 import torch
 import torch.nn.utils.parametrize as parametrize
 import copy
+import torch.nn as nn
+
+
+def _compact_pruned_architecture(model):
+    """
+    Elimina físicamente neuronas (Linear) y filtros/canales (Conv1d/Conv2d)
+    cuyos pesos sean íntegramente cero, compensando cualquier bias residual
+    en la capa siguiente y propagando el recorte dimensional para que hls4ml
+    sintetice un circuito hardware realmente reducido.
+    """
+    model = copy.deepcopy(model).cpu().eval()
+    named_modules = list(model.named_modules())
+
+    # Identificar capas paramétricas ordenadas en el flujo secuencial
+    layer_entries = []
+    for name, mod in named_modules:
+        if isinstance(mod, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.BatchNorm1d, nn.BatchNorm2d, nn.LayerNorm)):
+            layer_entries.append((name, mod))
+
+    if not layer_entries:
+        return model
+
+    # No recortamos la salida de la última capa de predicción (output_dim)
+    last_parametric_idx = -1
+    for idx in range(len(layer_entries) - 1, -1, -1):
+        if isinstance(layer_entries[idx][1], (nn.Linear, nn.Conv1d, nn.Conv2d)):
+            last_parametric_idx = idx
+            break
+
+    keep_indices = None
+    prev_was_conv = False
+    prev_conv_channels = None
+
+    for idx, (name, mod) in enumerate(layer_entries):
+        # 1. Aplicar recorte de entrada heredado de la capa anterior
+        if keep_indices is not None:
+            if isinstance(mod, (nn.Conv1d, nn.Conv2d)):
+                with torch.no_grad():
+                    mod.weight = nn.Parameter(mod.weight[:, keep_indices].contiguous(), requires_grad=False)
+                    mod.in_channels = len(keep_indices)
+                prev_was_conv = True
+                prev_conv_channels = mod.out_channels
+
+            elif isinstance(mod, nn.Linear):
+                with torch.no_grad():
+                    if prev_was_conv and prev_conv_channels is not None and prev_conv_channels > 0:
+                        # Transición Conv -> Flatten -> Linear: expandir máscara de canales al tamaño aplanado
+                        spatial_factor = mod.in_features // prev_conv_channels
+                        if spatial_factor > 0 and mod.in_features % prev_conv_channels == 0:
+                            expanded_idx = []
+                            for c in keep_indices.tolist():
+                                expanded_idx.extend(range(c * spatial_factor, (c + 1) * spatial_factor))
+                            lin_in_idx = torch.tensor(expanded_idx, dtype=torch.long)
+                        else:
+                            lin_in_idx = keep_indices
+                    else:
+                        lin_in_idx = keep_indices
+
+                    mod.weight = nn.Parameter(mod.weight[:, lin_in_idx].contiguous(), requires_grad=False)
+                    mod.in_features = len(lin_in_idx)
+                prev_was_conv = False
+
+            elif isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d, nn.LayerNorm)):
+                with torch.no_grad():
+                    if getattr(mod, 'weight', None) is not None:
+                        mod.weight = nn.Parameter(mod.weight[keep_indices].contiguous(), requires_grad=False)
+                    if getattr(mod, 'bias', None) is not None:
+                        mod.bias = nn.Parameter(mod.bias[keep_indices].contiguous(), requires_grad=False)
+                    if hasattr(mod, 'running_mean') and mod.running_mean is not None:
+                        mod.running_mean = mod.running_mean[keep_indices].contiguous()
+                    if hasattr(mod, 'running_var') and mod.running_var is not None:
+                        mod.running_var = mod.running_var[keep_indices].contiguous()
+                    if hasattr(mod, 'num_features'):
+                        mod.num_features = len(keep_indices)
+                    if hasattr(mod, 'normalized_shape'):
+                        mod.normalized_shape = (len(keep_indices),)
+                continue
+
+        # 2. Detectar neuronas/canales muertos en la salida de la capa actual (salvo en la capa de salida)
+        if idx < last_parametric_idx and isinstance(mod, (nn.Linear, nn.Conv1d, nn.Conv2d)):
+            with torch.no_grad():
+                w_flat = mod.weight.view(mod.weight.size(0), -1)
+                alive_mask = (w_flat.abs().sum(dim=1) > 0)
+
+                # Salvaguarda: mantener al menos 1 neurona/canal si el 100% fue podado
+                if alive_mask.sum().item() == 0:
+                    alive_mask[0] = True
+
+                if alive_mask.sum().item() < mod.weight.size(0):
+                    keep_indices = torch.nonzero(alive_mask, as_tuple=True)[0]
+                    dead_indices = torch.nonzero(~alive_mask, as_tuple=True)[0]
+
+                    # Compensar bias residual en la siguiente capa Linear si se podaron solo pesos
+                    if getattr(mod, 'bias', None) is not None and isinstance(mod, nn.Linear):
+                        dead_bias = mod.bias[dead_indices]
+                        if dead_bias.abs().sum().item() > 0:
+                            dead_act = torch.relu(dead_bias)
+                            for next_idx in range(idx + 1, len(layer_entries)):
+                                next_mod = layer_entries[next_idx][1]
+                                if isinstance(next_mod, nn.Linear):
+                                    if getattr(next_mod, 'bias', None) is None:
+                                        next_mod.bias = nn.Parameter(
+                                            torch.zeros(next_mod.out_features), requires_grad=False
+                                        )
+                                    next_mod.bias.add_(next_mod.weight[:, dead_indices] @ dead_act)
+                                    break
+                                elif isinstance(next_mod, (nn.Conv1d, nn.Conv2d, nn.BatchNorm1d, nn.BatchNorm2d, nn.LayerNorm)):
+                                    break
+
+                    mod.weight = nn.Parameter(mod.weight[keep_indices].contiguous(), requires_grad=False)
+                    if getattr(mod, 'bias', None) is not None:
+                        mod.bias = nn.Parameter(mod.bias[keep_indices].contiguous(), requires_grad=False)
+
+                    if isinstance(mod, nn.Linear):
+                        mod.out_features = len(keep_indices)
+                        prev_was_conv = False
+                    else:
+                        mod.out_channels = len(keep_indices)
+                        prev_was_conv = True
+                        prev_conv_channels = mod.out_channels
+                else:
+                    keep_indices = None
+                    prev_was_conv = isinstance(mod, (nn.Conv1d, nn.Conv2d))
+                    if prev_was_conv:
+                        prev_conv_channels = mod.out_channels
+        else:
+            keep_indices = None
+
+    return model
+
 
 def hls_convert(model, full_name, input_shape=(256, 15), precision='fixed<16,6>', technique="", reference_model=None):
     print(f" [HLS] Converting model: {full_name}")
@@ -165,6 +295,7 @@ def _prepare_pytorch_model_for_hls(model, reference_model=None):
                     pass
 
     # 2. Direct transplant of weights to the clean reference model (99% of cases)
+    # 2. Direct transplant of weights to a clean vanilla PyTorch model (supports pruned/SVD shapes)
     if reference_model is not None:
         clean_ref = copy.deepcopy(reference_model).cpu().eval()
         comp_modules = dict(unwrapped.named_modules())
@@ -187,28 +318,35 @@ def _prepare_pytorch_model_for_hls(model, reference_model=None):
             c_mod = comp_modules[name]
             if has_w:
                 w_tensor = _extract_clean_tensor(getattr(c_mod, 'weight', None), module=c_mod, is_weight=True)
-                if w_tensor is None or tuple(w_tensor.shape) != tuple(ref_mod.weight.shape):
+                if w_tensor is None or w_tensor.ndim != ref_mod.weight.ndim:
                     compatible = False
                     break
                 extracted_weights[(name, 'weight')] = w_tensor
 
             if has_b:
                 b_tensor = _extract_clean_tensor(getattr(c_mod, 'bias', None), module=c_mod, is_weight=False)
-                if b_tensor is not None and tuple(b_tensor.shape) != tuple(ref_mod.bias.shape):
+                if b_tensor is not None and b_tensor.ndim != ref_mod.bias.ndim:
                     compatible = False
                     break
                 if b_tensor is not None:
                     extracted_weights[(name, 'bias')] = b_tensor
 
         if compatible and extracted_weights:
+            ref_dict = dict(clean_ref.named_modules())
             for (mod_name, attr_name), tensor_val in extracted_weights.items():
-                target_mod = dict(clean_ref.named_modules())[mod_name]
+                target_mod = ref_dict[mod_name]
+                if attr_name == 'weight':
+                    if isinstance(target_mod, torch.nn.Linear):
+                        target_mod.out_features, target_mod.in_features = tensor_val.shape
+                    elif isinstance(target_mod, (torch.nn.Conv1d, torch.nn.Conv2d)):
+                        target_mod.out_channels = tensor_val.shape[0]
+                        target_mod.in_channels = tensor_val.shape[1]
                 target_mod.register_parameter(
                     attr_name,
                     torch.nn.Parameter(tensor_val, requires_grad=False)
                 )
             print(" [HLS] Compressed weights transplanted cleanly into vanilla PyTorch architecture.")
-            return clean_ref
+            return _compact_pruned_architecture(clean_ref)
 
     # 3. Fallback for models that change layer dimensions (e.g., SVD)
     try:
@@ -232,7 +370,7 @@ def _prepare_pytorch_model_for_hls(model, reference_model=None):
                         pass
                     module.register_parameter(attr_name, clean_param)
 
-    return clean_model
+    return _compact_pruned_architecture(clean_model)
 
 def extract_latency(project_path):
     """

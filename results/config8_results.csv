@@ -1,0 +1,2 @@
+model,framework,technique,sparsity_pct,original_rmse,compressed_rmse,original_energy_consumption_J,compressed_energy_consumption_J,original_latency_ms,compressed_latency_ms,rmse_increase,speedup_factor
+MyMLP_HLS,Uncompressed,False,0.0,0.044983111766578716,0.044983111766578716,0.0001348545874206578,0.000127399884593191,0.0047728794002416,0.004539194267859617,0.0,1.0514816327727197

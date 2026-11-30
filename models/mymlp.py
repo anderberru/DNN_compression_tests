@@ -76,23 +76,23 @@ class MyMLP_HLS(nn.Module):
 
     def forward(self, x):
         x = self.linear1(x)
-        x = x.unsqueeze(1)
-        x = self.batch1(x)
-        x = x.squeeze(1)
+        # x = x.unsqueeze(1)
+        # x = self.batch1(x)
+        # x = x.squeeze(1)
         x = self.relu(x)
         x = self.drop(x)
         
         x = self.linear2(x)
-        x = x.unsqueeze(1)
-        x = self.batch2(x)
-        x = x.squeeze(1)
+        # x = x.unsqueeze(1)
+        # x = self.batch2(x)
+        # x = x.squeeze(1)
         x = self.relu(x)
         x = self.drop(x)
 
         x = self.linear3(x)
-        x = x.unsqueeze(1)
-        x = self.batch3(x)
-        x = x.squeeze(1)
+        # x = x.unsqueeze(1)
+        # x = self.batch3(x)
+        # x = x.squeeze(1)
         x = self.relu(x)
 
         out = self.linear4(x)
