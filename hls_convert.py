@@ -247,11 +247,11 @@ def _extract_clean_tensor(val, module=None, is_weight=False):
                 return out.T.contiguous().detach().cpu().to(torch.float32)
         except Exception:
             pass
-    if val is None:
+    if val is None or isinstance(val, (bool, int, float, str)):
         return None
     if callable(val):
         val = val()
-    if val is None:
+    if val is None or isinstance(val, (bool, int, float, str)):
         return None
 
     # Si el módulo usa fake-quantization dinámica (NNCF / QAT / Quanto / ModelOpt)
@@ -294,8 +294,7 @@ def _prepare_pytorch_model_for_hls(model, reference_model=None):
                 except Exception:
                     pass
 
-    # 2. Direct transplant of weights to the clean reference model (99% of cases)
-    # 2. Direct transplant of weights to a clean vanilla PyTorch model (supports pruned/SVD shapes)
+    # 2. Direct transplant of weights to a clean vanilla PyTorch model (supports pruned/SVD/LSTM/GRU shapes)
     if reference_model is not None:
         clean_ref = copy.deepcopy(reference_model).cpu().eval()
         comp_modules = dict(unwrapped.named_modules())
@@ -306,9 +305,8 @@ def _prepare_pytorch_model_for_hls(model, reference_model=None):
         for name, ref_mod in clean_ref.named_modules():
             if name == "":
                 continue
-            has_w = hasattr(ref_mod, 'weight') and ref_mod.weight is not None
-            has_b = hasattr(ref_mod, 'bias') and ref_mod.bias is not None
-            if not (has_w or has_b):
+            ref_params = list(ref_mod.named_parameters(recurse=False))
+            if not ref_params:
                 continue
 
             if name not in comp_modules:
@@ -316,20 +314,19 @@ def _prepare_pytorch_model_for_hls(model, reference_model=None):
                 break
 
             c_mod = comp_modules[name]
-            if has_w:
-                w_tensor = _extract_clean_tensor(getattr(c_mod, 'weight', None), module=c_mod, is_weight=True)
-                if w_tensor is None or w_tensor.ndim != ref_mod.weight.ndim:
+            for param_name, ref_param in ref_params:
+                if ref_param is None:
+                    continue
+                is_w = 'weight' in param_name
+                c_val = getattr(c_mod, param_name, None)
+                t_val = _extract_clean_tensor(c_val, module=c_mod, is_weight=is_w)
+                if t_val is None or t_val.ndim != ref_param.ndim:
                     compatible = False
                     break
-                extracted_weights[(name, 'weight')] = w_tensor
+                extracted_weights[(name, param_name)] = t_val
 
-            if has_b:
-                b_tensor = _extract_clean_tensor(getattr(c_mod, 'bias', None), module=c_mod, is_weight=False)
-                if b_tensor is not None and b_tensor.ndim != ref_mod.bias.ndim:
-                    compatible = False
-                    break
-                if b_tensor is not None:
-                    extracted_weights[(name, 'bias')] = b_tensor
+            if not compatible:
+                break
 
         if compatible and extracted_weights:
             ref_dict = dict(clean_ref.named_modules())
@@ -355,14 +352,13 @@ def _prepare_pytorch_model_for_hls(model, reference_model=None):
         clean_model = unwrapped.cpu().eval()
 
     for module in clean_model.modules():
-        for attr_name in ['weight', 'bias']:
-            if hasattr(module, attr_name):
-                param = getattr(module, attr_name)
-                if param is None:
-                    continue
-                raw_data = getattr(param, 'data', param)
-                if type(raw_data) is not torch.Tensor:
-                    dense_data = _extract_clean_tensor(raw_data)
+        for attr_name, param in list(module.named_parameters(recurse=False)):
+            if param is None:
+                continue
+            raw_data = getattr(param, 'data', param)
+            if type(raw_data) is not torch.Tensor:
+                dense_data = _extract_clean_tensor(raw_data, module=module, is_weight=('weight' in attr_name))
+                if dense_data is not None:
                     clean_param = torch.nn.Parameter(dense_data, requires_grad=False)
                     try:
                         delattr(module, attr_name)
