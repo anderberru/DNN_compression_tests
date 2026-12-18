@@ -1,0 +1,8 @@
+hls4ml
+joblib
+numpy
+pandas
+pyRAPL
+PyYAML
+
+
