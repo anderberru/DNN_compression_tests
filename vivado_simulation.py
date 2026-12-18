@@ -107,7 +107,7 @@ def simulate_vivado(model_cache, grid_results, dataset_cache, input_shape_cache,
                 }
             )
         finally:
-            if os.path.exists(hls_project_dir):
+            if os.path.exists(hls_project_dir): # if you want to keep the HLS project, comment this block
                 try:
                     shutil.rmtree(hls_project_dir, ignore_errors=True)
                     print(f" [Clean] HLS project deleted: {hls_project_dir}")
