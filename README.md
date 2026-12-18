@@ -37,6 +37,24 @@ if needed. If `vivado: true` is set in the YAML, it also runs the hardware flow 
 writes `results/<config-name>_vivado_results.csv`; that flow requires a
 working Vivado/HLS environment.
 
+### Vivado/Vitis environment setup
+
+For Vivado/Vitis hardware experiments, source the settings script from your
+installation. This example uses `$HOME` rather than a user-specific absolute
+home-directory path:
+
+```bash
+source "$HOME/vivado/2026.1/Vitis/settings64.sh"
+```
+
+### CPU energy measurement
+
+Software experiments use pyRAPL to measure CPU energy. If pyRAPL cannot measure energy, grant read access to the powercap files:
+
+```bash
+sudo chmod -R a+r /sys/class/powercap/intel-rapl
+```
+
 ## Configuration files
 
 Configurations are YAML mappings. The following is a template; replace the
@@ -158,9 +176,7 @@ framework modules are imported during runner startup. See
 The software CSV contains one row per model/compression configuration,
 including compression identity, sparsity, prediction error, energy, and
 latency metrics. When enabled, the Vivado flow writes a separate hardware
-results CSV. Existing experiment configurations and result files can be used
-as references, but paths and optional backend requirements should be checked
-for the local environment before running them.
+results CSV.
 
 ### Implemented compression backends and references
 
